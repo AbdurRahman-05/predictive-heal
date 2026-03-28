@@ -1,0 +1,389 @@
+<!DOCTYPE html>
+
+<html>
+
+<head>
+
+<meta name="viewport" content="width=device-width, initial-scale=1.0">
+<title>ICU Advanced Monitor</title>
+
+<script src="https://cdn.jsdelivr.net/npm/chart.js"></script>
+
+<style>
+
+body{
+background:black;
+color:#00ff9c;
+font-family:Arial;
+text-align:center;
+margin: 0;
+padding: 15px;
+}
+
+h1{
+margin-top:10px;
+font-size: 1.8rem;
+}
+
+.cards-container {
+display: flex;
+flex-wrap: wrap;
+justify-content: center;
+gap: 15px;
+margin-top: 20px;
+}
+
+.card{
+border:2px solid #00ff9c;
+padding:20px;
+width: 100%;
+max-width: 200px;
+box-sizing: border-box;
+border-radius: 8px;
+transition: border-color 0.3s, box-shadow 0.3s;
+}
+
+.card.alert-active {
+border-color: #ff4444;
+box-shadow: 0 0 15px rgba(255, 68, 68, 0.5);
+animation: pulse-border 1s infinite;
+}
+
+@keyframes pulse-border {
+0%, 100% { box-shadow: 0 0 15px rgba(255, 68, 68, 0.3); }
+50% { box-shadow: 0 0 25px rgba(255, 68, 68, 0.7); }
+}
+
+.value{
+font-size:30px;
+font-weight: bold;
+margin-top: 10px;
+}
+
+#alarm{
+color:red;
+font-size:18px;
+margin-top:15px;
+font-weight: bold;
+line-height: 1.6;
+min-height: 30px;
+}
+
+.chart-container {
+position: relative;
+width: 100%;
+max-width: 900px;
+height: 300px;
+margin: 20px auto 0;
+}
+
+@media (max-width: 600px) {
+  .chart-container {
+    height: 250px;
+  }
+}
+
+button{
+padding:12px 24px;
+font-size:16px;
+margin-top:10px;
+cursor: pointer;
+background-color: #00ff9c;
+color: black;
+border: none;
+border-radius: 5px;
+font-weight: bold;
+margin: 5px;
+}
+
+button:hover {
+background-color: #00cc7a;
+}
+
+.sms-status {
+margin-top: 10px;
+font-size: 13px;
+color: #888;
+}
+
+.sms-status.sent {
+color: #00ff9c;
+}
+
+.sms-status.error {
+color: #ff4444;
+}
+
+.btn-row {
+display: flex;
+justify-content: center;
+flex-wrap: wrap;
+gap: 10px;
+margin-top: 10px;
+}
+
+</style>
+
+</head>
+
+<body>
+
+<h1>ICU PATIENT MONITOR</h1>
+
+<div class="btn-row">
+  <button onclick="connectBluetooth()">🔗 Connect Monitor</button>
+  <button onclick="testAlerts()">🧪 Test SMS Alert</button>
+</div>
+
+<div class="sms-status" id="smsStatus">SMS alerts ready</div>
+
+<div class="cards-container">
+
+<div class="card" id="tempCard">
+Temperature
+<div class="value" id="temp">--</div>
+</div>
+
+<div class="card" id="hrCard">
+Heart Rate
+<div class="value" id="hr">--</div>
+</div>
+
+<div class="card" id="spo2Card">
+SpO2
+<div class="value" id="spo2">--</div>
+</div>
+
+<div class="card" id="bpCard">
+Blood Pressure
+<div class="value" id="bp">--</div>
+</div>
+
+</div>
+
+<div id="alarm"></div>
+
+<div class="chart-container">
+  <canvas id="ecgGraph"></canvas>
+</div>
+
+<audio id="beep">
+<source src="https://actions.google.com/sounds/v1/alarms/beep_short.ogg">
+</audio>
+
+<script>
+
+// ─── Thresholds ──────────────────────────────
+const THRESHOLDS = {
+  temp:     { low: 35.0, high: 38.5, unit: '°C' },
+  hr:       { low: 50,   high: 120,  unit: 'BPM' },
+  spo2:     { low: 92,   high: null, unit: '%' },
+  systolic: { low: 90,   high: 140,  unit: 'mmHg' },
+  diastolic:{ low: 60,   high: 90,   unit: 'mmHg' }
+};
+
+// ─── SMS Cooldown ────────────────────────────
+let lastSmsSentTime = 0;
+const SMS_COOLDOWN_MS = 60000; // 60 seconds
+
+// ─── Chart Setup ─────────────────────────────
+let dataPoints=[];
+const ctx=document.getElementById("ecgGraph");
+
+const chart=new Chart(ctx,{
+type:'line',
+data:{
+labels:[],
+datasets:[{
+data:dataPoints,
+borderColor:"#00ff9c",
+borderWidth:2,
+pointRadius:0
+}]
+},
+options:{
+animation:false,
+maintainAspectRatio:false,
+scales:{
+y:{min:40,max:140}
+}
+}
+});
+
+let characteristic;
+
+// ─── Bluetooth Connection ────────────────────
+async function connectBluetooth(){
+
+const device = await navigator.bluetooth.requestDevice({
+filters:[{name:"HospitalMonitorESP32"}],
+optionalServices:["4fafc201-1fb5-459e-8fcc-c5c9c331914b"]
+});
+
+const server = await device.gatt.connect();
+
+const service = await server.getPrimaryService(
+"4fafc201-1fb5-459e-8fcc-c5c9c331914b"
+);
+
+characteristic = await service.getCharacteristic(
+"beb5483e-36e1-4688-b7f5-ea07361b26a8"
+);
+
+characteristic.startNotifications();
+
+characteristic.addEventListener(
+'characteristicvaluechanged',
+handleData
+);
+
+}
+
+// ─── Handle Incoming Data ────────────────────
+function handleData(event){
+
+let value=new TextDecoder().decode(event.target.value);
+let data=value.split(",");
+
+let temp=parseFloat(data[0]);
+let hr=parseInt(data[1]);
+let spo2=parseInt(data[2]);
+
+document.getElementById("temp").innerHTML=temp+" °C";
+document.getElementById("hr").innerHTML=hr+" BPM";
+document.getElementById("spo2").innerHTML=spo2+" %";
+
+// Blood pressure estimation
+let systolic = Math.round(100 + hr/2);
+let diastolic = Math.round(60 + spo2/5);
+
+document.getElementById("bp").innerHTML =
+systolic + " / " + diastolic;
+
+// ECG waveform animation
+let ecgValue = hr + (Math.sin(Date.now()/100)*10);
+
+dataPoints.push(ecgValue);
+
+if(dataPoints.length>60)
+dataPoints.shift();
+
+chart.data.labels=dataPoints.map((_,i)=>i);
+chart.data.datasets[0].data=dataPoints;
+chart.update();
+
+// Check all vitals for alerts
+checkAlerts(temp, hr, spo2, systolic, diastolic);
+}
+
+// ─── Alert Checking System ───────────────────
+function checkAlerts(temp, hr, spo2, systolic, diastolic) {
+  let alerts = [];
+
+  // Reset card styles
+  document.getElementById('tempCard').classList.remove('alert-active');
+  document.getElementById('hrCard').classList.remove('alert-active');
+  document.getElementById('spo2Card').classList.remove('alert-active');
+  document.getElementById('bpCard').classList.remove('alert-active');
+
+  // Temperature
+  if (temp < THRESHOLDS.temp.low) {
+    alerts.push(`🌡️ LOW Temperature: ${temp}°C (below ${THRESHOLDS.temp.low}°C)`);
+    document.getElementById('tempCard').classList.add('alert-active');
+  } else if (temp > THRESHOLDS.temp.high) {
+    alerts.push(`🌡️ HIGH Temperature: ${temp}°C (above ${THRESHOLDS.temp.high}°C)`);
+    document.getElementById('tempCard').classList.add('alert-active');
+  }
+
+  // Heart Rate
+  if (hr < THRESHOLDS.hr.low) {
+    alerts.push(`💓 LOW Heart Rate: ${hr} BPM (below ${THRESHOLDS.hr.low})`);
+    document.getElementById('hrCard').classList.add('alert-active');
+  } else if (hr > THRESHOLDS.hr.high) {
+    alerts.push(`💓 HIGH Heart Rate: ${hr} BPM (above ${THRESHOLDS.hr.high})`);
+    document.getElementById('hrCard').classList.add('alert-active');
+  }
+
+  // SpO2
+  if (spo2 < THRESHOLDS.spo2.low) {
+    alerts.push(`🫁 LOW SpO2: ${spo2}% (below ${THRESHOLDS.spo2.low}%)`);
+    document.getElementById('spo2Card').classList.add('alert-active');
+  }
+
+  // Blood Pressure
+  let bpAlerts = false;
+  if (systolic < THRESHOLDS.systolic.low) {
+    alerts.push(`🩸 LOW Systolic BP: ${systolic} mmHg (below ${THRESHOLDS.systolic.low})`);
+    bpAlerts = true;
+  } else if (systolic > THRESHOLDS.systolic.high) {
+    alerts.push(`🩸 HIGH Systolic BP: ${systolic} mmHg (above ${THRESHOLDS.systolic.high})`);
+    bpAlerts = true;
+  }
+  if (diastolic < THRESHOLDS.diastolic.low) {
+    alerts.push(`🩸 LOW Diastolic BP: ${diastolic} mmHg (below ${THRESHOLDS.diastolic.low})`);
+    bpAlerts = true;
+  } else if (diastolic > THRESHOLDS.diastolic.high) {
+    alerts.push(`🩸 HIGH Diastolic BP: ${diastolic} mmHg (above ${THRESHOLDS.diastolic.high})`);
+    bpAlerts = true;
+  }
+  if (bpAlerts) {
+    document.getElementById('bpCard').classList.add('alert-active');
+  }
+
+  // Update on-screen alarm
+  if (alerts.length > 0) {
+    document.getElementById("alarm").innerHTML =
+      "⚠️ ALERT ⚠️<br>" + alerts.join("<br>");
+    document.getElementById("beep").play();
+
+    // Send SMS if cooldown has passed
+    const now = Date.now();
+    if (now - lastSmsSentTime > SMS_COOLDOWN_MS) {
+      lastSmsSentTime = now;
+      sendSMSAlert(alerts.join("\n"));
+    }
+  } else {
+    document.getElementById("alarm").innerHTML = "";
+  }
+}
+
+// ─── Send SMS via Server ──────────────────────
+async function sendSMSAlert(message) {
+  const smsStatusEl = document.getElementById('smsStatus');
+  smsStatusEl.textContent = '📤 Sending SMS alert...';
+  smsStatusEl.className = 'sms-status';
+
+  try {
+    const response = await fetch('/send-alert', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        message: `🏥 ICU ALERT\n${message}\nTime: ${new Date().toLocaleString()}`
+      })
+    });
+
+    const result = await response.json();
+
+    if (result.success) {
+      smsStatusEl.textContent = `✅ SMS sent at ${new Date().toLocaleTimeString()}`;
+      smsStatusEl.className = 'sms-status sent';
+    } else {
+      smsStatusEl.textContent = `⚠️ ${result.error}`;
+      smsStatusEl.className = 'sms-status error';
+    }
+  } catch (err) {
+    smsStatusEl.textContent = `❌ Server error: ${err.message}`;
+    smsStatusEl.className = 'sms-status error';
+  }
+}
+
+// ─── Test Alert Button ───────────────────────
+function testAlerts() {
+  // Simulate abnormal values to test the SMS flow
+  checkAlerts(39.5, 130, 88, 150, 95);
+}
+
+</script>
+
+</body>
+</html>
